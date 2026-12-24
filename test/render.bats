@@ -358,3 +358,107 @@ KDL
   assert_output --partial "vim"
   refute_output --partial "no cached layout yet"
 }
+
+# ── hashed session folders (zellij ≥0.46) and agent panes ───────────────
+
+# hashed_session NAME DIR — move NAME's cache into a hashed folder.
+hashed_session() {
+  mv "$JOLT_CACHE_DIR/$1" "$JOLT_CACHE_DIR/$2"
+}
+
+@test "preview and tab count find sessions in hashed cache folders" {
+  hashed_session appr 02425a48cf98
+  run preview_render s:appr
+  assert_success
+  refute_output --partial "no cached layout yet"
+  assert_output --partial "1. "
+  run rows_build
+  assert_line --regexp $'^s:appr\t.*tabs?'
+}
+
+@test "of two cache folders with one name the newer is used" {
+  cp -r "$JOLT_CACHE_DIR/appr" "$JOLT_CACHE_DIR/ffffffffffff"
+  touch -d '1 hour ago' "$JOLT_CACHE_DIR/appr/session-metadata.kdl"
+  _session_dir appr
+  assert_equal "$REPLY" "$JOLT_CACHE_DIR/ffffffffffff"
+}
+
+# session_index NAME ID... — zellij's own name index, beside the cache.
+session_index() {
+  python3 - "${JOLT_CACHE_DIR%/*}/session_index-abc.sqlite" "$@" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("create table sessions (name text primary key, id text)")
+a = sys.argv[2:]
+c.executemany("insert into sessions values (?, ?)", zip(a[::2], a[1::2]))
+c.commit()
+PY
+}
+
+@test "an exited session's hashed folder is found through zellij's index" {
+  command -v python3 >/dev/null || skip "python3 needed"
+  # zellij removes the metadata, and the name with it, when a session exits.
+  hashed_session appr 02425a48cf98
+  rm "$JOLT_CACHE_DIR/02425a48cf98/session-metadata.kdl"
+  printf 'layout {\n    tab name="kept" {\n        pane command="vim"\n    }\n}\n' \
+    >"$JOLT_CACHE_DIR/02425a48cf98/session-layout.kdl"
+  session_index "it's gone" 111111111111 appr 02425a48cf98
+  run preview_render s:appr
+  refute_output --partial "no cached layout yet"
+  assert_output --partial "1. kept"
+  _session_dir "it's gone"
+  assert_equal "$REPLY" "$JOLT_CACHE_DIR/it's gone"
+}
+
+@test "a broken session index is ignored" {
+  mkdir "$JOLT_CACHE_DIR/02425a48cf98"
+  echo junk >"${JOLT_CACHE_DIR%/*}/session_index.sqlite"
+  run _session_dir appr
+  assert_success
+  assert_output ""
+}
+
+# agent_layout — a saved session with an unnamed, a named and a plain pane.
+agent_layout() {
+  A=11111111-2222-4333-8444-555555555555 B=11111111-2222-4333-8444-666666666666
+  mkdir -p "$JOLT_CACHE_DIR/ag"
+  cat >"$JOLT_CACHE_DIR/ag/session-layout.kdl" <<KDL
+layout {
+    tab name="t" focus=true {
+        pane command="bash" cwd="/x" focus=true {
+            args "/home/u/.local/bin/claude-zellij" "--pane-id" "$A" "--model" "opus"
+            start_suspended true
+        }
+        pane command="bash" name="mine" {
+            args "/home/u/.local/bin/codex-zellij" "--pane-id" "$B"
+        }
+        pane command="htop"
+    }
+}
+KDL
+  cat >"$BATS_TEST_TMPDIR/helper" <<SH
+printf 'claude\t$A\tFix "x" \\\\ y\ncodex\t$B\tother\n'
+SH
+  export JOLT_AGENT_HELPER="$BATS_TEST_TMPDIR/helper"
+}
+
+@test "resurrecting names unnamed agent panes and changes nothing else" {
+  agent_layout
+  f="$JOLT_CACHE_DIR/ag/session-layout.kdl"
+  cp "$f" "$BATS_TEST_TMPDIR/before"
+  agent_names_restore ag
+  run diff "$BATS_TEST_TMPDIR/before" "$f"
+  assert_line --index 0 "3c3"
+  assert_line --index 3 '>         pane command="bash" name="Fix \"x\" \\ y" cwd="/x" focus=true {'
+  assert_equal "${#lines[@]}" 4
+}
+
+@test "the preview shows agent panes as agent and title" {
+  agent_layout
+  printf 'ag [Created 1s ago] (EXITED - attach to resurrect)\n' >"$BATS_TEST_TMPDIR/ls.txt"
+  export STUB_LS="$BATS_TEST_TMPDIR/ls.txt"
+  run preview_render s:ag
+  assert_output --partial 'claude · Fix "x"'
+  assert_output --partial 'codex · mine'
+  refute_output --partial "--pane-id"
+}

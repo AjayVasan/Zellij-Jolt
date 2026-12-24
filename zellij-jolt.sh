@@ -33,7 +33,7 @@ unset _jolt_bmaj _jolt_bmin
 
 # ── core ────────────────────────────────────────────────────────────────
 
-JOLT_VERSION="2.0.0"
+JOLT_VERSION="2.1.0"
 
 # Feature floors.
 JOLT_MIN_BASH="4.2"
@@ -895,7 +895,60 @@ sessions_read() {
     printf '%s' "$buf"
 }
 
-# meta_read NAME — parse $JOLT_CACHE_DIR/NAME/session-metadata.kdl into
+# _session_index — ID<TAB>NAME from zellij's session index (0.46+), read
+# with sqlite3 or python3; nothing when neither is installed.
+_session_index() {
+    local db q='select id, name from sessions where id is not null'
+    for db in "${JOLT_CACHE_DIR%/*}"/session_index*.sqlite; do
+        [[ -r $db ]] || continue
+        if command -v sqlite3 >/dev/null 2>&1; then
+            sqlite3 -readonly -separator $'\t' -cmd '.timeout 500' "$db" "$q" </dev/null 2>/dev/null
+        elif command -v python3 >/dev/null 2>&1; then
+            python3 -I -c 'import sqlite3, sys
+c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True, timeout=0.5)
+for r in c.execute(sys.argv[2]): print("%s\t%s" % r)' "$db" "$q" </dev/null 2>/dev/null
+        fi
+    done
+    return 0
+}
+
+# _session_dir NAME — NAME's folder in the session cache, in REPLY. Zellij
+# used to name it after the session; since 0.46 new sessions get a hashed
+# folder and only the metadata inside (its first line) has the name. That
+# file goes when the session exits; from then on only zellij's own index
+# knows the name. The folders are indexed once per process, and the index
+# is only asked when a folder without metadata is there.
+_session_dir() {
+    local f d l id
+    if [[ ${JOLT_SDIRS_FOR:-} != "$JOLT_CACHE_DIR" ]]; then
+        unset JOLT_SDIRS
+        declare -gA JOLT_SDIRS=()
+        JOLT_SDIRS_FOR=$JOLT_CACHE_DIR
+        for f in "$JOLT_CACHE_DIR"/*/session-metadata.kdl; do
+            [[ -r $f ]] && IFS= read -r l <"$f" && [[ $l == 'name "'* ]] || continue
+            _kdl_str "${l#name }"
+            [[ -n $REPLY ]] || continue
+            d=${f%/*}
+            # Same name twice (an old folder left behind): the newer one.
+            [[ -n ${JOLT_SDIRS[$REPLY]+x} && ! $f -nt ${JOLT_SDIRS[$REPLY]}/session-metadata.kdl ]] && continue
+            JOLT_SDIRS[$REPLY]=$d
+        done
+        for d in "$JOLT_CACHE_DIR"/*/; do
+            d=${d%/}
+            [[ ${d##*/} =~ ^[0-9a-f]{12}$ && ! -e $d/session-metadata.kdl ]] || continue
+            while IFS=$'\t' read -r id l; do
+                [[ -n $id && -n $l && -z ${JOLT_SDIRS[$l]+x} && -d $JOLT_CACHE_DIR/$id ]] || continue
+                JOLT_SDIRS[$l]=$JOLT_CACHE_DIR/$id
+            done < <(_session_index)
+            break
+        done
+    fi
+    REPLY="$JOLT_CACHE_DIR/$1"
+    [[ -n $1 && -n ${JOLT_SDIRS[$1]+x} ]] && REPLY=${JOLT_SDIRS[$1]}
+    return 0
+}
+
+# meta_read NAME — parse NAME's cached session-metadata.kdl into
 #   tab<TAB>POSITION<TAB>ACTIVE<TAB>NAME
 #   pane<TAB>TAB_POSITION<TAB>TITLE<TAB>COMMAND
 # Only non-plugin, non-suppressed panes are listed; COMMAND is the pane's
@@ -904,7 +957,9 @@ sessions_read() {
 # nested history/layout blocks never leak in. Returns 1 if the file is
 # missing.
 meta_read() {
-    local f="$JOLT_CACHE_DIR/$1/session-metadata.kdl"
+    local f
+    _session_dir "$1"
+    f="$REPLY/session-metadata.kdl"
     local line key val depth=0 top="" blk="" buf=""
     local t_pos t_act t_name p_tab p_title p_cmd p_plugin p_supp
     [[ -n $1 && -f $f && -r $f ]] || return 1
@@ -969,7 +1024,9 @@ meta_read() {
 # with a command are listed; a shell running a script (`bash …/foo`) shows
 # as the script's name. Returns 1 if the file is missing.
 layout_read() {
-    local f="${JOLT_CACHE_DIR:-}/$1/session-layout.kdl" line t open close
+    local f line t open close
+    _session_dir "$1"
+    f="$REPLY/session-layout.kdl"
     local depth=0 tpos=-1 intab=0 pend=0 pcmd="" ptitle="" tname act
     local str='"([^"\\]|\\.)*"'
     [[ -f $f ]] || return 1
@@ -1016,7 +1073,11 @@ layout_read() {
                 bash | sh | zsh | dash | fish)
                     if [[ $line =~ ^args[[:space:]]+($str) ]]; then
                         _kdl_str "${BASH_REMATCH[1]}"
-                        [[ $REPLY == -* ]] || pcmd=${REPLY##*/}
+                        if _agent_pane "$line"; then
+                            pcmd="$AP_AGENT-zellij --pane-id $AP_ID"
+                        elif [[ $REPLY != -* ]]; then
+                            pcmd=${REPLY##*/}
+                        fi
                     fi
                     ;;
             esac
@@ -1036,7 +1097,9 @@ layout_read() {
 # layout_cwd NAME — the top-level `cwd "…"` of NAME's cached
 # session-layout.kdl, or empty (always succeeds).
 layout_cwd() {
-    local f="$JOLT_CACHE_DIR/$1/session-layout.kdl" line depth=0
+    local f line depth=0
+    _session_dir "$1"
+    f="$REPLY/session-layout.kdl"
     [[ -n $1 && -f $f && -r $f ]] || return 0
     while IFS= read -r line || [[ -n $line ]]; do
         _trim_line "$line"
@@ -1051,6 +1114,67 @@ layout_cwd() {
             return 0
         fi
     done <"$f"
+    return 0
+}
+
+# ── agent panes ─────────────────────────────────────────────────────────
+
+# _agent_pane TEXT — is TEXT the command of an agent-zellij pane? Sets
+# AP_AGENT and AP_ID.
+_agent_pane() {
+    local re='(^|[/[:space:]"])([a-z]+)-zellij(\.sh)?"?[[:space:]]+"?--pane-id"?[[:space:]]+"?([0-9A-Fa-f-]{36})'
+    AP_AGENT="" AP_ID=""
+    [[ $1 =~ $re ]] || return 1
+    AP_AGENT=${BASH_REMATCH[2]} AP_ID=${BASH_REMATCH[4]}
+}
+
+# _agent_titles — read TEXT lines on stdin, look up the conversation title
+# of every agent pane in them, and fill the associative array AP_TITLE
+# (pane ID → title), which the caller declares. One child process for all.
+_agent_titles() {
+    local l ask="" id t
+    local helper=${JOLT_AGENT_HELPER:-${JOLT_SELF%/*}/agent-zellij.sh}
+    while IFS= read -r l; do
+        _agent_pane "$l" && ask+="$AP_AGENT $AP_ID"$'\n'
+    done
+    [[ -n $ask && -r $helper ]] || return 0
+    while IFS=$'\t' read -r _ id t; do
+        [[ -n $id ]] && AP_TITLE[$id]=$t
+    done < <(printf '%s' "$ask" | bash "$helper" --pane-titles 2>/dev/null)
+}
+
+# agent_names_restore NAME — before NAME is resurrected, give the agent
+# panes in its saved layout the title of their conversation where they have
+# no name. Zellij never saves titles that programs set, so sessions saved
+# before agent-zellij named its panes would come back as "bash /…/…-zellij
+# --pane-id …". Only adds name="…"; anything unexpected leaves it alone.
+agent_names_restore() {
+    # shellcheck disable=SC1003  # one backslash, not an escaped quote
+    local f line prev="" out="" t n=0 bs='\' cmd='^([[:space:]]*pane[[:space:]]+command="([^"\\]|\\.)*")(.*)$'
+    local -A AP_TITLE=()
+    _session_dir "$1"
+    f="$REPLY/session-layout.kdl"
+    [[ -f $f && -w $f ]] || return 0
+    _agent_titles <"$f"
+    ((${#AP_TITLE[@]})) || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $prev =~ $cmd && $prev != *' name="'* && $line == *args* ]] && _agent_pane "$line" &&
+            [[ -n ${AP_TITLE[$AP_ID]:-} ]]; then
+            [[ $prev =~ $cmd ]]
+            t=${AP_TITLE[$AP_ID]//"$bs"/"$bs$bs"}
+            t=${t//\"/"$bs\""}
+            prev="${BASH_REMATCH[1]} name=\"$t\"${BASH_REMATCH[3]}"
+            n=$((n + 1))
+        fi
+        out+=$prev$'\n'
+        prev=$line
+    done <"$f"
+    ((n)) || return 0
+    out+=$prev$'\n'
+    # The loop starts with an empty "previous line".
+    out=${out#$'\n'}
+    printf '%s' "$out" >"$f.jolt.$$" 2>/dev/null && mv -f "$f.jolt.$$" "$f" 2>/dev/null
+    rm -f "$f.jolt.$$" 2>/dev/null
     return 0
 }
 
@@ -1134,9 +1258,11 @@ state_mru() {
 # _last_used NAME — epoch NAME was last used, in REPLY: mru entry, else the
 # mtime of its cache dir, else 0.
 _last_used() {
-    local d="$JOLT_CACHE_DIR/$1" m=""
+    local d m=""
     _state_mru "$1"
     [[ -n $REPLY ]] && return 0
+    _session_dir "$1"
+    d=$REPLY
     if [[ -n $1 && -e $d ]]; then
         m=$(stat -c %Y "$d" 2>/dev/null || stat -f %m "$d" 2>/dev/null) || m=""
     fi
@@ -1402,7 +1528,9 @@ _rule() {
 # (0 and return 1 without a cache). Same block rules as meta_read, but
 # stops once the top-level tabs block closes: --list needs only the count.
 _tab_count() {
-    local f="$JOLT_CACHE_DIR/$1/session-metadata.kdl" line depth=0 top="" n=0
+    local f line depth=0 top="" n=0
+    _session_dir "$1"
+    f="$REPLY/session-metadata.kdl"
     REPLY=0
     [[ -n $1 && -f $f && -r $f ]] || return 1
     while IFS= read -r line || [[ -n $line ]]; do
@@ -1434,7 +1562,7 @@ _tab_count() {
 # Hot path (every fzf reload): state files are read once, cache dir
 # mtimes come from a single stat call, and there are no per-row subshells.
 rows_build() {
-    local -A mru=() pinned=() mtime=()
+    local -A mru=() pinned=() mtime=() dirname=()
     local -a names=() stats=() epochs=() groups=() order=() dirs=()
     local l name st t g i j k maxw=0 w out="" pin glyph info dname stat_out
     _render_colors_init
@@ -1455,8 +1583,12 @@ rows_build() {
         [[ -n $name ]] || continue
         names+=("$name")
         stats+=("$st")
-        if [[ -z ${mru[$name]+x} && -n $JOLT_CACHE_DIR && -e $JOLT_CACHE_DIR/$name ]]; then
-            dirs+=("$JOLT_CACHE_DIR/$name")
+        if [[ -z ${mru[$name]+x} && -n $JOLT_CACHE_DIR ]]; then
+            _session_dir "$name"
+            if [[ -e $REPLY ]]; then
+                dirs+=("$REPLY")
+                dirname[$REPLY]=$name
+            fi
         fi
     done < <(sessions_read)
 
@@ -1467,8 +1599,8 @@ rows_build() {
         while IFS= read -r l; do
             t=${l%%$'\t'*}
             name=${l#*$'\t'}
-            name=${name#"$JOLT_CACHE_DIR/"}
-            [[ $t =~ ^[0-9]+$ ]] && mtime[$name]=$t
+            name=${dirname[$name]:-}
+            [[ -n $name && $t =~ ^[0-9]+$ ]] && mtime[$name]=$t
         done <<<"$stat_out"
     fi
 
@@ -1611,7 +1743,7 @@ _pv_wrap() {
 _pv_session() {
     local name=$1 n s a st="" age="" t cwd h meta l kind b c text pos
     local -a tnames=() tact=()
-    local -A seen=() plist=() pcount=()
+    local -A seen=() plist=() pcount=() AP_TITLE=()
 
     while IFS=$'\t' read -r n s a; do
         if [[ $n == "$name" ]]; then
@@ -1664,6 +1796,7 @@ _pv_session() {
         _pv_edge ╰ ╯
         return 0
     fi
+    [[ $meta == *-zellij*--pane-id* ]] && _agent_titles <<<"$meta"
     # Records: tab POS ACTIVE NAME / pane TAB TITLE CMD (fields may be
     # empty, so split by hand rather than with IFS=TAB read).
     while IFS= read -r l; do
@@ -1683,6 +1816,13 @@ _pv_session() {
         fi
         text=${b:-$c}
         [[ -n $c && $c != "$b" && -n $b ]] && text+=" — $c"
+        # Agent panes: "claude · Fix the login bug", not the wrapper command.
+        if _agent_pane "$text"; then
+            t=${AP_TITLE[$AP_ID]:-}
+            _agent_pane "$b" || t=${b:-$t}
+            _agent_pane "$text"
+            text="$AP_AGENT${t:+ · $t}"
+        fi
         [[ -n ${seen[$a$'\x1f'$text]+x} ]] && continue
         seen[$a$'\x1f'$text]=1
         pcount[$a]=$((${pcount[$a]:-0} + 1))
@@ -1900,6 +2040,7 @@ go() {
             return 1
         fi
         state_touch "$name" || true
+        [[ -n $new || ${JOLT_DRY_RUN:-} == 1 ]] || _restore_names_if_exited "$name"
         _resave_later "${ZELLIJ_SESSION_NAME:-}"
         # Options first, then `--` so a name starting with "-" stays a name.
         argv=(zellij action switch-session)
@@ -1918,6 +2059,7 @@ go() {
     fi
     state_touch "$name" || true
     if [[ -z $new ]]; then
+        [[ ${JOLT_DRY_RUN:-} == 1 ]] || _restore_names_if_exited "$name"
         run_or_exec zellij attach "$name"
         return
     fi
@@ -1940,6 +2082,11 @@ go() {
     else
         run_or_exec zellij attach -c "$name"
     fi
+}
+
+_restore_names_if_exited() {
+    _session_status "$1" && [[ $REPLY == exited ]] || return 0
+    agent_names_restore "$1"
 }
 
 # _resave_later SESSION — when we switch away from SESSION, zellij's last
@@ -2162,44 +2309,66 @@ doctor() {
         printf 'config %s (not found, using defaults)\n' "$JOLT_CONFIG_FILE"
     fi
     printf 'state %s\n' "$JOLT_STATE_DIR"
-    _doctor_claude
+    _doctor_agents
     return "$rc"
 }
 
-# _doctor_claude — report the claude-zellij integration (optional, never
-# fails the doctor): the wrapper, and which `claude` a resurrected pane
-# would run under the PATH zellij gets from us.
-_doctor_claude() {
-    local c d s first="" ifs=$IFS
-    local -a dirs found=()
-    if command -v claude-zellij >/dev/null 2>&1; then
-        printf 'claude-zellij %s\n' "$(command -v claude-zellij)"
-    else
-        printf 'claude-zellij missing (optional: ./install.sh installs it)\n'
-    fi
-    # Walk PATH by hand: `type -ap` hides non-executable files, which are
-    # exactly the broken ones a command pane trips over.
+# _doctor_agents — report the agent integration (optional, never fails the
+# doctor): which agents a restored pane would find and whether their
+# conversations and names come back.
+_doctor_agents() {
+    local c d s a first wrap n=0 ifs=$IFS
+    local -a dirs found
     IFS=: read -r -a dirs <<<"${PATH:-}"
     IFS=$ifs
-    for d in ${dirs[@]+"${dirs[@]}"}; do
-        c="${d:-.}/claude"
-        [[ -e $c || -L $c ]] || continue
-        # /bin → /usr/bin and similar: report each file once.
-        for s in ${found[@]+"${found[@]}"}; do
-            [[ $c -ef $s ]] && continue 2
-        done
-        found+=("$c")
-        if [[ -z $first ]]; then
-            first=$c
-            if [[ -x $c && ! -d $c ]]; then
-                printf 'claude %s\n' "$c"
-                continue
+    for a in claude omp opencode codex gemini pi grok; do
+        first="" found=()
+        # Walk PATH by hand: `type -ap` hides non-executable files, which are
+        # exactly the broken ones a command pane trips over.
+        for d in ${dirs[@]+"${dirs[@]}"}; do
+            c="${d:-.}/$a"
+            [[ -e $c || -L $c ]] || continue
+            # /bin → /usr/bin and similar: report each file once.
+            for s in ${found[@]+"${found[@]}"}; do
+                [[ $c -ef $s ]] && continue 2
+            done
+            found+=("$c")
+            if [[ -z $first ]]; then
+                first=$c
+                if [[ -x $c && ! -d $c ]]; then
+                    wrap="conversation restore on"
+                    command -v "$a-zellij" >/dev/null 2>&1 || wrap="conversation restore OFF: re-run the installer"
+                    printf '%s %s (%s)\n' "$a" "$c" "$wrap"
+                    n=$((n + 1))
+                    continue
+                fi
+                printf '%s %s (NOT executable: restored %s panes fail with "permission denied"; remove it or put a working %s earlier in PATH)\n' "$a" "$c" "$a" "$a"
+            elif [[ ! -x $c || -d $c ]]; then
+                printf '%s %s (shadowed, not executable; consider removing it)\n' "$a" "$c"
             fi
-            printf 'claude %s (NOT executable: restored claude panes fail with "permission denied"; remove it or put a working claude earlier in PATH)\n' "$c"
-        elif [[ ! -x $c || -d $c ]]; then
-            printf 'claude %s (shadowed, not executable; consider removing it)\n' "$c"
-        fi
+        done
     done
+    if ((n == 0)); then
+        printf 'agents none found (claude, omp, opencode, codex, gemini, pi, grok)\n'
+        return 0
+    fi
+    d=${JOLT_SELF%/*}
+    s=""
+    for c in "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.bashrc" "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/zellij-jolt.fish"; do
+        grep -q "zellij-jolt/shell\." "$c" 2>/dev/null && s+=" $c"
+    done
+    if [[ -n $s ]]; then
+        printf 'shell setup%s\n' "$s"
+    else
+        printf 'shell setup missing (typing "claude" etc. in zellij will not be restored; re-run the installer)\n'
+    fi
+    zellij_ver
+    if ((REPLY > 0 && REPLY < $(ver_to_int 0.44.0))); then
+        printf 'pane names need zellij >= 0.44 to be saved\n'
+    fi
+    if grep -qE '^[[:space:]]*session_serialization[[:space:]]+false' "$JOLT_ZELLIJ_CONFIG" 2>/dev/null; then
+        printf 'session_serialization is false in %s: zellij saves nothing to resurrect\n' "$JOLT_ZELLIJ_CONFIG"
+    fi
 }
 
 # _pause — after a message, wait for one key so the next fzf redraw does
