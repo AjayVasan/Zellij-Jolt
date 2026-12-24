@@ -72,7 +72,7 @@ run_install() {
   chmod 755 "$BATS_TEST_TMPDIR/ro"
   assert_failure 1
   assert_output --partial "Error:"
-  refute_output --partial "✓"
+  refute_output --partial "✓ installed"
 }
 
 @test "install exits 1 when only the bin dir is unwritable (symlink step fails)" {
@@ -83,7 +83,7 @@ run_install() {
   chmod 755 "$BATS_TEST_TMPDIR/robin"
   assert_failure 1
   assert_output --partial "could not create the symlink"
-  refute_output --partial "✓"
+  refute_output --partial "✓ installed"
 }
 
 @test "uninstall removes the symlink and install dir" {
@@ -96,11 +96,12 @@ run_install() {
   [ ! -e "$HOME/.local/share/zellij-jolt" ]
 }
 
-@test "uninstall prints that it does not touch shortcuts/terminal config" {
+@test "uninstall says what it leaves alone" {
   run_install --yes
   run_install --uninstall
   assert_success
-  assert_output --partial "did not touch"
+  assert_output --partial "Not touched"
+  assert_output --partial "GNOME keyboard shortcut"
 }
 
 @test "--help prints usage and exits 0 without installing" {
@@ -131,10 +132,75 @@ run_install() {
     [ -x "/usr/bin/$bin" ] && ln -sf "/usr/bin/$bin" "$CORE_DIR/$bin"
   done
 
+  printf '#!/bin/sh\nexit 1\n' >"$STUB_DIR/sudo"
+  chmod +x "$STUB_DIR/sudo"
   PATH="$STUB_DIR:$CORE_DIR"
   export PATH
   run_install --yes
   assert_output --partial "pacman"
+  assert_output --partial "still needs zellij fzf"
+  refute_output --partial "Jolted in!"
+}
+
+@test "distros without a zellij package are never told to apt/dnf install it" {
+  JOLT_INSTALL_NO_MAIN=1 source "$REPO/install.sh"
+  run pkg_install_cmd apt zellij
+  assert_failure
+  run pkg_install_cmd dnf zellij fzf
+  assert_failure
+  command() { [ "$2" = sudo ]; }
+  run pkg_install_cmd apk zellij fzf
+  assert_output "sudo apk add zellij fzf"
+}
+
+@test "without sudo or doas the package manager is not suggested" {
+  JOLT_INSTALL_NO_MAIN=1 source "$REPO/install.sh"
+  id() { echo 1000; }
+  command() { false; }
+  run pkg_install_cmd apk zellij fzf
+  assert_failure
+  command() { [ "$2" = doas ]; }
+  run pkg_install_cmd apk zellij fzf
+  assert_output "doas apk add zellij fzf"
+}
+
+@test "a failed package install falls back to the official binaries" {
+  JOLT_INSTALL_NO_MAIN=1 source "$REPO/install.sh"
+  detect_pkg_mgr() { echo apk; }
+  pkg_install_cmd() { echo false; }
+  still_missing() { :; }
+  fetch_tool() { echo "FETCH $1"; }
+  DEPS=1 YES=1 MISSING=(zellij fzf)
+  run install_tools
+  assert_line "FETCH zellij"
+  assert_line "FETCH fzf"
+}
+
+@test "tools already in the bin folder count even when it is not on PATH yet" {
+  mkdir -p "$HOME/.local/bin"
+  mv "$STUB_DIR/zellij" "$STUB_DIR/fzf" "$HOME/.local/bin/"
+  mkdir "$BATS_TEST_TMPDIR/sys"
+  ln -s /usr/bin/* "$BATS_TEST_TMPDIR/sys/"
+  rm -f "$BATS_TEST_TMPDIR/sys/zellij" "$BATS_TEST_TMPDIR/sys/fzf"
+  PATH="$STUB_DIR:$BATS_TEST_TMPDIR/sys" run_install --yes
+  assert_output --partial "Jolted in!"
+  refute_output --partial "is not installed"
+}
+
+@test "a download that fails its checksum is not installed" {
+  JOLT_INSTALL_NO_MAIN=1 source "$REPO/install.sh"
+  BIN_DIR="$HOME/bin"
+  uname() { [ "$1" = -s ] && echo Linux || echo x86_64; }
+  download() {
+    case "$1" in
+      *.sha256sum) echo "0000  zellij" >"$2" ;;
+      *) printf '#!/bin/sh\n' >"$BATS_TEST_TMPDIR/zellij"; tar -czf "$2" -C "$BATS_TEST_TMPDIR" zellij ;;
+    esac
+  }
+  run fetch_tool zellij
+  assert_failure
+  assert_output --partial "does not match"
+  [ ! -e "$HOME/bin/zellij" ]
 }
 
 @test "below-floor zellij version prints a warning but still installs" {
@@ -159,7 +225,7 @@ run_install() {
 # ── terminal hook snippets ────────────────────────────────────────────
 
 @test "prints alacritty snippet" {
-  run_install --yes
+  run_install --terminal
   assert_output --partial '[terminal]'
   assert_output --partial 'shell = "'
 }
@@ -167,7 +233,7 @@ run_install() {
 @test "prints kitty snippet when kitty is present" {
   add_stub kitty
   rm -f "$STUB_DIR/alacritty"
-  run_install --yes
+  run_install --terminal
   assert_output --partial 'shell '
   assert_output --partial "$HOME/.local/bin/zellij-jolt"
 }
@@ -175,42 +241,41 @@ run_install() {
 @test "prints ghostty snippet when ghostty is present" {
   add_stub ghostty
   rm -f "$STUB_DIR/alacritty"
-  run_install --yes
+  run_install --terminal
   assert_output --partial 'command = '
 }
 
 @test "prints wezterm snippet when wezterm is present" {
   add_stub wezterm
   rm -f "$STUB_DIR/alacritty"
-  run_install --yes
+  run_install --terminal
   assert_output --partial 'config.default_prog = { "'
 }
 
 @test "prints foot snippet when foot is present" {
   add_stub foot
   rm -f "$STUB_DIR/alacritty"
-  run_install --yes
+  run_install --terminal
   assert_output --partial '[main]'
   assert_output --partial 'shell='
 }
 
 @test "prints snippets for every detected terminal, not just the first" {
   add_stub kitty
-  run_install --yes
+  run_install --terminal
   assert_output --partial '[terminal]'
   assert_output --partial 'shell '
 }
 
 @test "prints the --init-shell hint as the alternative" {
-  run_install --yes
+  run_install --terminal
   assert_output --partial '--init-shell'
 }
 
-@test "PATH hint prints BIN_DIR when BIN_DIR is not on PATH" {
-  PATH="$STUB_DIR:/usr/bin:/bin"
-  export PATH
-  run_install --yes
-  assert_output --partial "$HOME/.local/bin"
+@test "without a known shell it says how to set up by hand" {
+  SHELL=/bin/tcsh run_install --yes
+  assert_success
+  assert_output --partial "unknown shell"
 }
 
 # ── GNOME shortcut: opt-in gate ───────────────────────────────────────
@@ -344,19 +409,14 @@ jolt_install_source() {
   assert_output 0
 }
 
-# ── claude-zellij ─────────────────────────────────────────────────────
+# ── agents and shell setup ────────────────────────────────────────────
 
-# claude_stub — a fake claude on PATH so the alias step runs.
-claude_stub() {
-  printf '#!/bin/sh\n' >"$STUB_DIR/claude"
-  chmod +x "$STUB_DIR/claude"
-}
-
-@test "installs claude-zellij next to zellij-jolt" {
+@test "links every agent wrapper to one script" {
   run_install --yes
   assert_success
-  [ -L "$HOME/.local/bin/claude-zellij" ]
-  [ -x "$HOME/.local/share/zellij-jolt/claude-zellij.sh" ]
+  for a in claude omp opencode codex gemini pi grok; do
+    [ "$(readlink "$HOME/.local/bin/$a-zellij")" = "$HOME/.local/share/zellij-jolt/agent-zellij.sh" ]
+  done
 }
 
 @test "a hand-made claude-zellij is kept as .bak, never lost" {
@@ -370,77 +430,101 @@ claude_stub() {
   [ -L "$HOME/.local/bin/claude-zellij" ]
 }
 
-@test "re-install does not back up its own claude-zellij" {
-  run_install --yes
+@test "upgrading from 2.0 repoints claude-zellij without a backup" {
+  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/zellij-jolt"
+  echo old >"$HOME/.local/share/zellij-jolt/claude-zellij.sh"
+  ln -s "$HOME/.local/share/zellij-jolt/claude-zellij.sh" "$HOME/.local/bin/claude-zellij"
   run_install --yes
   assert_success
   [ ! -e "$HOME/.local/bin/claude-zellij.bak" ]
+  [ ! -e "$HOME/.local/share/zellij-jolt/claude-zellij.sh" ]
+  [ -x "$HOME/.local/bin/claude-zellij" ]
 }
 
-@test "adds a guarded flag-free claude alias to .zshrc" {
-  claude_stub
-  SHELL=/bin/zsh run_install --yes
-  assert_success
-  run cat "$HOME/.zshrc"
-  assert_output --partial "alias claude='claude-zellij'"
-  assert_output --partial 'ZELLIJ'
-  refute_output --partial dangerously
-}
-
-@test "an rc that already mentions claude-zellij is left unchanged" {
-  claude_stub
-  printf "alias claude='claude-zellij --my-flags'\n" >"$HOME/.bashrc"
-  SHELL=/bin/bash run_install --yes
-  assert_success
-  assert_output --partial "left unchanged"
-  run cat "$HOME/.bashrc"
-  assert_output "alias claude='claude-zellij --my-flags'"
-}
-
-@test "fish gets a conf.d file" {
-  claude_stub
-  SHELL=/usr/bin/fish run_install --yes
-  assert_success
-  run cat "$HOME/.config/fish/conf.d/claude-zellij.fish"
-  assert_output --partial "alias claude claude-zellij"
-}
-
-@test "the alias is added once across re-installs" {
-  claude_stub
-  SHELL=/bin/zsh run_install --yes
-  SHELL=/bin/zsh run_install --yes
-  run grep -c "alias claude='claude-zellij'" "$HOME/.zshrc"
-  assert_output 1
-}
-
-@test "--no-claude installs neither the wrapper nor the alias" {
-  claude_stub
-  SHELL=/bin/zsh run_install --yes --no-claude
-  assert_success
-  [ ! -e "$HOME/.local/bin/claude-zellij" ]
-  [ ! -e "$HOME/.zshrc" ]
-}
-
-@test "no alias when claude is missing or only a non-executable stub" {
-  # A PATH with just the tools install.sh needs, plus a broken claude stub.
-  local tools="$BATS_TEST_TMPDIR/tools" c
-  mkdir -p "$tools"
-  for c in bash basename dirname cp chmod ln mkdir mv rm grep sort head cat tr; do
-    ln -s "$(command -v "$c")" "$tools/$c"
-  done
-  echo 'echo stub' >"$tools/claude"
-  SHELL=/bin/zsh run env -u XDG_DATA_HOME -u XDG_BIN_HOME -u XDG_CURRENT_DESKTOP \
-    PATH="$STUB_DIR:$tools" "$tools/bash" "$REPO/install.sh" --yes
-  assert_success
-  [ ! -e "$HOME/.zshrc" ]
-}
-
-@test "uninstall removes our claude-zellij but not a hand-made one" {
+@test "an upgrade replaces scripts instead of writing into running ones" {
   run_install --yes
-  run_install --uninstall
+  local f="$HOME/.local/share/zellij-jolt/agent-zellij.sh"
+  exec 9<"$f"
+  echo "# changed" >>"$f"
+  local before after
+  before=$(ls -i "$f")
+  run_install --yes
+  after=$(ls -i "$f")
+  exec 9<&-
+  [ "$before" != "$after" ]
+}
+
+@test "adds one marked block to the rc, once, for zsh, bash and fish" {
+  local sh rc
+  for sh in zsh:.zshrc bash:.bashrc fish:.config/fish/config.fish; do
+    rc="$HOME/${sh#*:}"
+    SHELL=/bin/${sh%%:*} run_install --yes
+    SHELL=/bin/${sh%%:*} run_install --yes
+    assert_success
+    run grep -c '>>> zellij-jolt >>>' "$rc"
+    assert_output 1
+    run cat "$rc"
+    refute_output --partial dangerously
+  done
+}
+
+@test "shell setup is added even before any agent is installed" {
+  SHELL=/bin/zsh run_install --yes
+  assert_success
+  [ -s "$HOME/.zshrc" ]
+}
+
+@test "--no-agents adds neither wrappers nor shell setup" {
+  SHELL=/bin/zsh run_install --yes --no-agents
+  assert_success
   [ ! -e "$HOME/.local/bin/claude-zellij" ]
-  mkdir -p "$HOME/.local/bin"
+  [ ! -e "$HOME/.zshrc" ]
+}
+
+@test "uninstall restores the rc exactly and leaves hand-made wrappers" {
+  printf 'a=1\n\n\nb=2\n' >"$HOME/.zshrc"
+  cp "$HOME/.zshrc" "$HOME/before"
+  SHELL=/bin/zsh run_install --yes
+  run_install --uninstall
+  assert_success
+  cmp "$HOME/before" "$HOME/.zshrc"
+  [ ! -e "$HOME/.local/bin/claude-zellij" ]
+  [ ! -e "$HOME/.local/share/zellij-jolt" ]
   echo '# mine' >"$HOME/.local/bin/claude-zellij"
   run_install --uninstall
   [ -f "$HOME/.local/bin/claude-zellij" ]
+}
+
+# sh_setup SHELL SCRIPT — run SCRIPT in SHELL after sourcing shell.sh, with
+# fake agents that print how they were called.
+sh_setup() {
+  mkdir -p "$HOME/.local/bin" "$BATS_TEST_TMPDIR/ag"
+  local a
+  for a in claude codex; do
+    printf '#!/bin/sh\necho "real %s $*"\n' $a >"$BATS_TEST_TMPDIR/ag/$a"
+    printf '#!/bin/sh\necho "wrapped %s $*"\n' $a >"$HOME/.local/bin/$a-zellij"
+  done
+  chmod +x "$BATS_TEST_TMPDIR/ag/"* "$HOME/.local/bin/"*
+  printf '%s\n' "$2" >"$BATS_TEST_TMPDIR/rc"
+  PATH="$BATS_TEST_TMPDIR/ag:/usr/bin:/bin" run env -u XDG_BIN_HOME "$1" "$BATS_TEST_TMPDIR/rc"
+}
+
+@test "shell.sh wraps agents only inside zellij, and keeps aliases with flags" {
+  local s
+  for s in bash zsh; do
+    command -v $s >/dev/null || continue
+    sh_setup $s "ZELLIJ=0; [ $s = bash ] && shopt -s expand_aliases; alias claude='claude --mine'
+. '$REPO/shell.sh'
+eval 'claude hi'; codex x; command codex y"
+    assert_output $'wrapped claude --mine hi\nwrapped codex x\nreal codex y'
+    sh_setup $s "unset ZELLIJ; . '$REPO/shell.sh'; claude hi"
+    assert_output "real claude hi"
+    sh_setup $s "ZELLIJ=0; claude() { echo own; }; . '$REPO/shell.sh'; claude hi"
+    assert_output own
+  done
+}
+
+@test "shell.sh puts the bin dir on PATH" {
+  sh_setup bash ". '$REPO/shell.sh'; echo \$PATH"
+  assert_output --regexp "^$HOME/.local/bin:"
 }

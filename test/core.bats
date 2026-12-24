@@ -11,7 +11,7 @@ setup() {
 @test "version" {
   run "$REPO/zellij-jolt.sh" --version
   assert_success
-  assert_output "zellij-jolt 2.0.0"
+  assert_output "zellij-jolt 2.1.0"
 }
 
 @test "help lists the CLI" {

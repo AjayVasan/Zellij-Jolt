@@ -4,14 +4,14 @@
 
 **Jolt into your Zellij sessions — fuzzy picker, live preview, instant attach.**
 
-**🤖 Claude Code panes come back with their conversation.**
+**🤖 Claude Code, Codex, OpenCode, omp, Gemini, pi and Grok panes come back with their conversation and their name.**
 
-[![Version](https://img.shields.io/badge/version-2.0.0-73d936?style=flat-square)](https://github.com/AjayVasan/Zellij-Jolt/releases)
+[![Version](https://img.shields.io/badge/version-2.1.0-73d936?style=flat-square)](https://github.com/AjayVasan/Zellij-Jolt/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-ffdd33?style=flat-square)](LICENSE)
 [![Bash](https://img.shields.io/badge/bash-%E2%89%A54.2-4eaa25?style=flat-square&logo=gnubash&logoColor=white)](#requirements)
 [![Zellij](https://img.shields.io/badge/zellij-%E2%89%A50.39-f97316?style=flat-square)](https://zellij.dev)
 [![fzf](https://img.shields.io/badge/fzf-%E2%89%A50.38-96a6c8?style=flat-square)](https://github.com/junegunn/fzf)
-[![Tests](https://img.shields.io/badge/tests-258%20passing-73d936?style=flat-square)](test/)
+[![Tests](https://img.shields.io/badge/tests-282%20passing-73d936?style=flat-square)](test/)
 [![ShellCheck](https://img.shields.io/badge/shellcheck-clean-73d936?style=flat-square)](https://www.shellcheck.net)
 
 <img src="docs/assets/demo.gif" alt="Zellij-Jolt demo: browsing sessions with live preview, fuzzy filtering, key help and the project picker" width="900">
@@ -20,21 +20,22 @@
 
 Zellij-Jolt turns your terminal into a keyboard-first launcher for [Zellij](https://zellij.dev). Open a terminal, and an `fzf` picker lists every session: pinned, active and exited. A live preview shows each session's tabs and running commands. From that one screen you can attach, create, rename, pin, delete, resurrect, or open a project or layout.
 
-It's a **single bash script** with no daemon and no plugin. It reads Zellij's own session cache and only changes a session when you press a key.
+It's **plain bash** with no daemon and no plugin. It reads Zellij's own session cache and only changes a session when you press a key.
 
 > [!TIP]
-> **🤖 Running Claude Code in Zellij? Your conversations survive restarts.**
+> **🤖 Running AI agents in Zellij? Their conversations survive restarts.**
 >
-> When Zellij restores a session after a reboot or crash, a pane that was running `claude` normally starts a blank chat. Zellij-Jolt bundles **`claude-zellij`**, which makes that pane reopen the **same conversation**. The installer sets it up; press Enter on the restored pane and you're back where you left off. [How it works ↓](#claude-code-panes)
+> When Zellij restores a session after a reboot or crash, a pane that was running `claude`, `codex` or `opencode` normally starts a blank chat and loses its name. With Zellij-Jolt it reopens the **same conversation** under the **same pane name**. The installer sets it up; press Enter on the restored pane and you're back where you left off. [How it works ↓](#ai-agent-panes)
 >
 > <img src="docs/assets/claude-resume.gif" alt="Claude Code in a Zellij pane is told a codeword; the session is killed, resurrected from Zellij-Jolt, Enter is pressed on the restored pane, and Claude answers the codeword from the same conversation" width="900">
 
 ## Quick start
 
 ```bash
-git clone https://github.com/AjayVasan/Zellij-Jolt && cd Zellij-Jolt && ./install.sh
-zellij-jolt
+npx github:AjayVasan/Zellij-Jolt
 ```
+
+It asks once, installs, and offers to fetch `zellij` and `fzf` if you don't have them. Open a new terminal and run `zellij-jolt`. This needs Node and `git`; without Node, see [Install](#install).
 
 Then make it your terminal's shell or bind it inside Zellij. See [Setup](#setup).
 
@@ -42,7 +43,8 @@ Then make it your terminal's shell or bind it inside Zellij. See [Setup](#setup)
 
 | | |
 |---|---|
-| 🤖 **Claude Code panes survive restarts** | Bundled `claude-zellij` makes a pane running `claude` reopen the same conversation when Zellij resurrects the session. See [Claude Code panes](#claude-code-panes). |
+| 🤖 **AI agent panes survive restarts** | Panes running `claude`, `codex`, `opencode`, `omp`, `gemini`, `pi` or `grok` reopen the same conversation when Zellij resurrects the session. See [AI agent panes](#ai-agent-panes). |
+| 🏷️ **Pane names survive too** | The title an agent gives its conversation becomes the pane's saved name. A name you typed yourself is never replaced. |
 | 🔎 **One fuzzy list** | Actions, pinned, active and exited sessions in one picker, ordered pinned → active → exited → current. Type a name that doesn't exist to create it. |
 | 👁️ **Live preview** | Status, age, last used, cwd, and every tab with its panes' running commands (`▸` marks the active tab). |
 | ♻️ **Resurrect** | Exited sessions stay in the list with their saved layout. Pick one to bring it back. |
@@ -96,30 +98,33 @@ Then make it your terminal's shell or bind it inside Zellij. See [Setup](#setup)
 ## Install
 
 ```bash
-git clone https://github.com/AjayVasan/Zellij-Jolt
-cd Zellij-Jolt
-./install.sh
+npx github:AjayVasan/Zellij-Jolt               # install, or upgrade
+npx github:AjayVasan/Zellij-Jolt --uninstall   # remove it again
 ```
 
-This copies `zellij-jolt.sh` to `${XDG_DATA_HOME:-~/.local/share}/zellij-jolt/`, symlinks it at `${XDG_BIN_HOME:-~/.local/bin}/zellij-jolt`, checks dependency versions, and prints the config snippet for any terminal emulator it detects (see Setup below). On GNOME it also offers to register a keyboard shortcut (opt-in, skipped entirely under `--yes` or when stdin isn't a terminal; the shortcut opens zellij-jolt in the first terminal it finds — alacritty, kitty, wezterm, ghostty, foot or gnome-terminal — and is skipped when there is none).
+Without Node (needs `git`):
 
-```
-Usage: install.sh [--yes] [--no-shortcut] [--no-claude] [--uninstall] [--help]
-
-  --yes           Non-interactive: accept every default, never prompt.
-  --no-shortcut   Skip the GNOME keyboard-shortcut question entirely.
-  --no-claude     Don't install claude-zellij or its shell alias.
-  --uninstall     Remove the installed script and symlink, then exit.
-  --help          Show this help.
-
-Stdin that isn't a terminal (e.g. piped input) behaves like --yes.
+```bash
+git clone https://github.com/AjayVasan/Zellij-Jolt && ./Zellij-Jolt/install.sh
 ```
 
-It also installs the bundled `claude-zellij` wrapper at `${XDG_BIN_HOME:-~/.local/bin}/claude-zellij` (an existing, different one is kept as `claude-zellij.bak`) and offers to add the alias described in [Claude Code panes](#claude-code-panes). `--no-claude` skips both.
+The installer:
 
-`./install.sh --uninstall` removes the symlinks and install directory only — it never touches shell rc files, terminal config, or GNOME shortcuts.
+- copies the scripts to `~/.local/share/zellij-jolt/` and links the commands in `~/.local/bin/`;
+- offers to install a missing `zellij` or `fzf`, with your package manager when it has both, otherwise as the official GitHub binaries, checked against their published SHA-256;
+- adds one marked block to `~/.zshrc`, `~/.bashrc` or `config.fish`, which puts `~/.local/bin` on your `PATH` and turns on [AI agent panes](#ai-agent-panes);
+- on GNOME, offers a keyboard shortcut.
 
-Make sure `${XDG_BIN_HOME:-~/.local/bin}` is on your `PATH`.
+| Option | |
+|---|---|
+| `--yes` | Don't ask anything; accept the defaults. Input that isn't a terminal does the same. |
+| `--deps` | Also install zellij and fzf if missing, without asking |
+| `--no-agents` | Don't set up conversation restore for AI agents |
+| `--no-shortcut` | Don't offer the GNOME keyboard shortcut |
+| `--terminal` | Show how to open Zellij-Jolt in every new terminal window |
+| `--uninstall` | Remove everything the installer added |
+
+`XDG_DATA_HOME` and `XDG_BIN_HOME` are respected. Upgrading is safe while agent panes are open.
 
 ## Setup
 
@@ -170,23 +175,43 @@ keybinds {
 }
 ```
 
-## Claude Code panes
+## AI agent panes
 
-When Zellij resurrects a session (after a reboot, or when you pick an exited session in Zellij-Jolt), it re-runs each pane's saved command. For `claude` that starts a *new* conversation. The bundled `claude-zellij` wrapper fixes that: it gives each pane an ID that Zellij saves with the command, remembers which conversation the pane had open (following `/resume` and `/clear`), and resumes it on restore.
+Zellij saves the command of every pane and runs it again when it resurrects a session. For an AI agent that means a *new*, empty conversation. It also saves only pane names set by hand, so the title your agent gave the pane is lost.
 
-Like any restored command pane, it waits for you to press Enter before it starts (Zellij shows `Waiting to run: … claude-zellij --pane-id …`).
+Zellij-Jolt fixes both. Inside Zellij, the shell setup runs each agent through a small wrapper that:
 
-The installer adds this to your shell rc (`~/.zshrc`, `~/.bashrc`, or a fish `conf.d` file) — only if the rc doesn't already mention `claude-zellij`, so an existing setup is left alone:
+- gives the pane an ID that Zellij saves with the command, and records which conversation the pane has open, also after `/new`, `/clear` or `/resume`;
+- sets the conversation's title as the pane's name, so Zellij saves it. If you rename a pane yourself, your name stays.
 
-```bash
-# claude-zellij (zellij-jolt): inside Zellij, `claude` reopens its
-# conversation when Zellij restores the pane.
-if [[ -n ${ZELLIJ:-} ]] && command -v claude-zellij >/dev/null 2>&1; then
-    alias claude='claude-zellij'
-fi
-```
+| Agent | Command | Checked with |
+|---|---|---|
+| Claude Code | `claude` | 2.1.358 |
+| Codex | `codex` | 0.180.0 |
+| OpenCode | `opencode` | 1.19.6 and 2.4.1 |
+| omp | `omp` | 18.1.14 |
+| Gemini CLI | `gemini` | 0.74.1 |
+| pi | `pi` | 1.11.0 |
+| Grok | `grok` | 0.2.51 |
 
-The alias adds no flags of its own; anything you type after `claude` is passed through. Outside Zellij, and for `claude -p`, `--version` and subcommands like `claude mcp`, the wrapper just runs `claude`. A `claude --resume ID` or `--continue` pane is wrapped too, so it also comes back after a restore. Conversation records live in `${XDG_DATA_HOME:-~/.local/share}/claude-zellij/` and are dropped after 60 days (`CLAUDE_ZELLIJ_KEEP_DAYS`). Set `CLAUDE_ZELLIJ_BIN` to run a specific `claude` binary.
+**Just type the command as always.** Your own aliases and flags keep working, and none are added. Like any restored command pane, it waits for Enter before it starts (Zellij shows `Waiting to run: … claude-zellij --pane-id …`).
+
+Good to know:
+
+- Installed another agent later? It is picked up in the next shell you open.
+- Outside Zellij, and for one-off uses such as `claude -p`, `codex exec` or `claude mcp`, the agent runs directly.
+- Panes that were open before you installed this are not tracked. Quit the agent, open a new shell and continue the conversation there, e.g. with `claude --continue`.
+- Codex and OpenCode don't say which pane a conversation belongs to. With several of them in one directory, panes are told apart by their terminal title, so a conversation is only recorded once it has one.
+- OpenCode needs `sqlite3` or `python3` to look up its conversations.
+
+| Variable | |
+|---|---|
+| `JOLT_AGENTS=off` | Turn it off (set it before the shell setup is loaded). `command claude` skips it once. |
+| `JOLT_PANE_NAMES=off` | Restore conversations, but leave pane names alone |
+| `CLAUDE_ZELLIJ_BIN` | Run a specific binary; likewise `CODEX_ZELLIJ_BIN`, `OMP_ZELLIJ_BIN`, … |
+| `CLAUDE_ZELLIJ_KEEP_DAYS` | Forget panes unused for this long (default 365) |
+
+The records are small files in `~/.local/share/<agent>-zellij/`. The conversations themselves stay where the agent keeps them.
 
 ## Keys
 
@@ -263,6 +288,9 @@ zellij-jolt --preview-dir DIR       (internal) project preview listing
 
 ## Troubleshooting
 
+- **A restored agent pane starts an empty conversation**: run `zellij-jolt --doctor`. It shows for each agent whether restore is on, and whether the shell setup is loaded. Only panes started after the setup are tracked.
+- **`zellij-jolt: command not found`**: open a new terminal; the installer's `PATH` line only applies to new shells.
+- **An exited session shows "no cached layout yet"**: Zellij 0.46 and newer need `sqlite3` or `python3` installed for this. A session that ended before Zellij first saved it has nothing to show either.
 - **Preview shows errors / garbled output under zsh** — fixed in v2 (the preview callback now re-invokes the script by absolute path instead of relying on `$SHELL`, which broke under zsh in v1).
 - **`bash: command not found` or version errors on macOS** — macOS ships bash 3.2. Install a newer one with `brew install bash`; you don't need to change your login shell, Zellij-Jolt will use it directly.
 - **Running it from inside a Zellij session** — Zellij-Jolt detects `$ZELLIJ` and uses `zellij action switch-session` instead of starting a nested session. Selecting the session you're already in is a no-op. `switch-session` needs zellij ≥ 0.44; on older versions Zellij-Jolt says so — detach first (Ctrl-o d) and run it outside.
@@ -277,8 +305,9 @@ zellij-jolt --preview-dir DIR       (internal) project preview listing
   fd missing
   config /home/you/.config/zellij-jolt/config (not found, using defaults)
   state /home/you/.local/state/zellij-jolt
-  claude-zellij /home/you/.local/bin/claude-zellij
-  claude /home/you/.local/bin/claude
+  claude /home/you/.local/bin/claude (conversation restore on)
+  codex /usr/bin/codex (conversation restore on)
+  shell setup /home/you/.zshrc
   ```
 - **Restored `claude` pane says `permission denied`** — the pane ran a `claude` that isn't executable, usually `/usr/bin/claude` left behind by a broken `npm install -g @anthropic-ai/claude-code`. It happens when the terminal starts Zellij-Jolt directly: no rc file runs, so PATH lacks `~/.local/bin`. Zellij-Jolt now puts `~/.local/bin` (and `~/bin`, `$XDG_BIN_HOME`) back on PATH before starting Zellij, and `claude-zellij` skips non-executable copies. `--doctor` lists every `claude` on PATH and flags broken ones; remove the stale copy (e.g. `sudo npm rm -g @anthropic-ai/claude-code`) to be sure. Sessions already running keep their old PATH until the Zellij server restarts.
 - **Project picker (`ctrl-o`) is empty** — without `zoxide`, it scans `PROJECT_ROOTS`, or your home directory when none of those exist, up to `PROJECT_DEPTH` levels. Set `PROJECT_ROOTS` to where your repos live, or raise `PROJECT_DEPTH`.
@@ -287,19 +316,19 @@ zellij-jolt --preview-dir DIR       (internal) project preview listing
 
 ## How it works
 
-Zellij-Jolt reads Zellij's own session list (`zellij list-sessions`) and its on-disk session cache (`${XDG_CACHE_HOME:-~/.cache}/zellij/contract_version_*/session_info`) to build the picker and preview — it never creates, modifies, or deletes a session on its own. Every session mutation (delete, purge, rename, pin, attach, create) happens only in direct response to a key you press or a session you select.
+Zellij-Jolt reads Zellij's own session list (`zellij list-sessions`) and its on-disk session cache (`${XDG_CACHE_HOME:-~/.cache}/zellij/contract_version_*/session_info`) to build the picker and preview — it never creates, modifies, or deletes a session on its own. Agent panes get their conversation from the wrapper described in [AI agent panes](#ai-agent-panes); when you resurrect a session that was saved without their names, Zellij-Jolt first adds them to its saved layout. Every session mutation (delete, purge, rename, pin, attach, create) happens only in direct response to a key you press or a session you select.
 
 ## Uninstall
 
 ```bash
-./install.sh --uninstall
+npx github:AjayVasan/Zellij-Jolt --uninstall     # or ./install.sh --uninstall
 ```
 
-Then remove any terminal config snippet or `--init-shell` line you added, and delete `${XDG_CONFIG_HOME:-~/.config}/zellij-jolt` and `${XDG_STATE_HOME:-~/.local/state}/zellij-jolt` if you want to drop your config/MRU/pins too.
+This removes the scripts, the links and the shell block. Your sessions, conversations and pins stay, and so do zellij, fzf and anything you added yourself (terminal config, `--init-shell` line, GNOME shortcut). Delete `~/.config/zellij-jolt` and `~/.local/state/zellij-jolt` to drop your settings and pins too.
 
 ## Roadmap
 
-**M2 — Ship**: AUR (stable + `-git`), Homebrew tap, Nix package, curl installer, man page, shell completions, CI (Linux + macOS, shellcheck, shfmt), comparison table.
+**M2 — Ship**: AUR (stable + `-git`), Homebrew tap, Nix package, man page, shell completions, CI (Linux + macOS, shellcheck, shfmt), comparison table.
 
 **M3 — Differentiators**: live `dump-screen` preview, SSH remote sessions, git worktree/branch sessions, AI-agent status column, session notes, doctor-reap of zombie sessions.
 

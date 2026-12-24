@@ -1,0 +1,15 @@
+{
+  "name": "zellij-jolt",
+  "version": "2.1.0",
+  "description": "Fuzzy session picker for Zellij with live preview. AI agent panes (Claude Code, Codex, OpenCode, omp, Gemini, pi, Grok) come back with their conversation and name.",
+  "keywords": ["zellij", "fzf", "terminal", "session-manager", "claude-code", "codex", "opencode", "gemini-cli", "ai-agents"],
+  "homepage": "https://github.com/AjayVasan/Zellij-Jolt#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/AjayVasan/Zellij-Jolt.git" },
+  "bugs": "https://github.com/AjayVasan/Zellij-Jolt/issues",
+  "license": "MIT",
+  "author": "Ajay Vasan",
+  "bin": { "zellij-jolt": "bin/zellij-jolt.js" },
+  "files": ["bin/", "zellij-jolt.sh", "agent-zellij.sh", "shell.sh", "shell.fish", "install.sh"],
+  "os": ["linux", "darwin"],
+  "engines": { "node": ">=16" }
+}

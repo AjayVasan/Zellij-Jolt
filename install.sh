@@ -1,62 +1,84 @@
 #!/usr/bin/env bash
-# zellij-jolt installer
+# zellij-jolt installer. Usually started by npx; also works
+# from a clone (./install.sh) and as `curl … | bash`.
 #
-# Installs zellij-jolt.sh to ${XDG_DATA_HOME:-~/.local/share}/zellij-jolt/
-# and symlinks it at ${XDG_BIN_HOME:-~/.local/bin}/zellij-jolt. Checks for
-# zellij/fzf (required) and warns on versions below the floors this
-# script supports; detects which terminal emulators are present and
-# prints the exact config snippet for each, plus the --init-shell hint;
-# optionally (opt-in, never with --yes) registers a GNOME custom keyboard
-# shortcut. Also installs the bundled claude-zellij wrapper next to it and,
-# unless the rc already mentions claude-zellij, adds a guarded
-# `alias claude=claude-zellij` (inside Zellij only) to the shell rc
-# (--no-claude skips both). `--uninstall` removes the symlinks and install
-# dir only — it never touches shell rc files, terminal config, or GNOME
-# shortcuts.
+# Puts the scripts in ${XDG_DATA_HOME:-~/.local/share}/zellij-jolt, links
+# them into ${XDG_BIN_HOME:-~/.local/bin}, and adds one marked block to your
+# shell rc. Offers to install zellij and fzf when they are missing. Running
+# it again upgrades in place; --uninstall takes all of it out again.
 #
-# When sourced with JOLT_INSTALL_NO_MAIN=1, only defines functions (used
-# by test/install.bats to unit-test the GNOME duplicate-scan logic
-# directly, since --yes / non-tty stdin always skip that path end-to-end).
+# Must run on bash 3.2 (stock macOS). When sourced with
+# JOLT_INSTALL_NO_MAIN=1, only defines functions (test/install.bats).
 set -uo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+REPO_URL="https://github.com/AjayVasan/Zellij-Jolt"
 SCRIPT_NAME="zellij-jolt"
-SOURCE="$REPO_DIR/$SCRIPT_NAME.sh"
-CZ_NAME="claude-zellij"
-CZ_SOURCE="$REPO_DIR/$CZ_NAME.sh"
+AGENTS="claude omp opencode codex gemini pi grok"
+FILES="zellij-jolt.sh agent-zellij.sh shell.sh shell.fish"
 INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/zellij-jolt"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+NPX="npx github:AjayVasan/Zellij-Jolt"  # how to run this again, for hints
 
 FLOOR_ZELLIJ="0.39"
 FLOOR_FZF="0.38"
+FLOOR_BASH="4.2"
+
+RC_START="# >>> zellij-jolt >>>"
+RC_END="# <<< zellij-jolt <<<"
 
 TERMINALS=(alacritty ghostty kitty wezterm foot)
 
-GREEN='\033[0;32m'
-CYAN='\033[0;36m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
+GREEN=$'\033[0;32m'
+CYAN=$'\033[0;36m'
+YELLOW=$'\033[1;33m'
+RED=$'\033[0;31m'
+DIM=$'\033[2m'
+NC=$'\033[0m'
+if [[ -n ${NO_COLOR:-} || ! -t 1 ]]; then
+    GREEN="" CYAN="" YELLOW="" RED="" DIM="" NC=""
+fi
 
 YES=0
+DEPS=0
 NO_SHORTCUT=0
-NO_CLAUDE=0
-UNINSTALL=0
+NO_AGENTS=0
+ACTION=install
 
 # ── Small helpers ─────────────────────────────────────────────────────
 
 usage() {
     cat <<EOF
-Usage: install.sh [--yes] [--no-shortcut] [--no-claude] [--uninstall] [--help]
+Usage: $NPX [options]
+   or: ./install.sh [options]
 
-  --yes           Non-interactive: accept every default, never prompt.
-  --no-shortcut   Skip the GNOME keyboard-shortcut question entirely.
-  --no-claude     Don't install claude-zellij or its shell alias.
-  --uninstall     Remove the installed script and symlink, then exit.
+  --yes           Don't ask anything; accept the defaults.
+  --deps          Also install zellij and fzf if missing, without asking.
+  --no-agents     Don't set up conversation restore for AI agents.
+  --no-shortcut   Don't offer the GNOME keyboard shortcut.
+  --terminal      Show how to open zellij-jolt in every new terminal window.
+  --uninstall     Remove everything the installer added.
   --help          Show this help.
-
-Stdin that isn't a terminal (e.g. piped input) behaves like --yes.
 EOF
+}
+
+ok() { printf '%s\n' "  ${GREEN}✓${NC} $1"; }
+note() { printf '%s\n' "  ${YELLOW}!${NC} $1"; }
+
+# tilde PATH — PATH with $HOME shortened, for messages.
+tilde() {
+    # shellcheck disable=SC2088  # display only
+    case "$1" in
+        "$HOME"/*) printf '~/%s\n' "${1#"$HOME"/}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# ask PROMPT — yes unless answered with n. Only called interactively.
+ask() {
+    local ans
+    read -rp "$1 [Y/n] " ans || return 1
+    [[ -z $ans || $ans =~ ^[Yy] ]]
 }
 
 # extract_version RAW — first dotted-numeric token in RAW, e.g. turns
@@ -81,7 +103,7 @@ version_ge() {
 # detect_pkg_mgr — echoes the first package manager found on PATH.
 detect_pkg_mgr() {
     local mgr
-    for mgr in pacman apt dnf brew; do
+    for mgr in pacman brew apk apt dnf; do
         if command -v "$mgr" >/dev/null 2>&1; then
             printf '%s\n' "$mgr"
             return 0
@@ -90,16 +112,28 @@ detect_pkg_mgr() {
     return 1
 }
 
-# pkg_install_hint MGR PKG... — the install command for that manager.
-pkg_install_hint() {
+# pkg_install_cmd MGR PKG... — the command that installs PKGs with MGR.
+# Fails when MGR doesn't carry one of them: Debian/Ubuntu and Fedora have no
+# zellij package (and an fzf that is often too old). Fails too when it needs
+# root and there is no way to get it.
+pkg_install_cmd() {
     local mgr="$1"
     shift
+    local sudo=""
+    if [[ $mgr != brew && $(id -u 2>/dev/null) != 0 ]]; then
+        if command -v sudo >/dev/null 2>&1; then
+            sudo="sudo "
+        elif command -v doas >/dev/null 2>&1; then
+            sudo="doas "
+        else
+            return 1
+        fi
+    fi
     case "$mgr" in
-        pacman) printf 'sudo pacman -S %s\n' "$*" ;;
-        apt) printf 'sudo apt install %s\n' "$*" ;;
-        dnf) printf 'sudo dnf install %s\n' "$*" ;;
+        pacman) printf '%spacman -S --needed %s\n' "$sudo" "$*" ;;
+        apk) printf '%sapk add %s\n' "$sudo" "$*" ;;
         brew) printf 'brew install %s\n' "$*" ;;
-        *) printf 'Install %s using your package manager.\n' "$*" ;;
+        *) return 1 ;;
     esac
 }
 
@@ -187,7 +221,7 @@ gsettings_register_shortcut() {
         binding "$binding"
     gsettings set "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$path" \
         command "$command"
-    echo -e "${GREEN}✓${NC} Registered $binding -> $name"
+    ok "keyboard shortcut Ctrl+Shift+Enter opens zellij-jolt"
 }
 
 # gnome_shortcut_command TARGET — the command line a GNOME shortcut should
@@ -213,304 +247,395 @@ gnome_shortcut_command() {
     return 1
 }
 
-# ── Steps ──────────────────────────────────────────────────────────────
+# ── Dependencies ───────────────────────────────────────────────────────
 
-print_header() {
-    echo -e "${GREEN}╭──────────────────────────────────────────╮${NC}"
-    echo -e "${GREEN}│${NC}  ${YELLOW}zellij-jolt installer${NC}                    ${GREEN}│${NC}"
-    echo -e "${GREEN}╰──────────────────────────────────────────╯${NC}"
-    echo ""
-}
-
-check_dependencies() {
-    local -a required=(zellij fzf)
-    local -a missing=()
-    local c
-    for c in "${required[@]}"; do
-        command -v "$c" >/dev/null 2>&1 || missing+=("$c")
-    done
-
-    if [[ ${#missing[@]} -eq 0 ]]; then
-        return 0
-    fi
-
-    echo -e "${RED}Missing:${NC} ${missing[*]}"
-    local mgr
-    if mgr="$(detect_pkg_mgr)"; then
-        echo -e "${YELLOW}Install them first:${NC}"
-        echo "  $(pkg_install_hint "$mgr" "${missing[@]}")"
+# tool_version CMD — its version, or nothing.
+tool_version() {
+    # shellcheck disable=SC2016  # expanded by the bash we ask
+    if [[ $1 == bash ]]; then
+        bash -c 'printf "%s.%s.%s\n" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}" "${BASH_VERSINFO[2]}"' 2>/dev/null
     else
-        echo -e "${YELLOW}Install them first using your package manager.${NC}"
-    fi
-    echo ""
-
-    if [[ $YES -eq 1 ]]; then
-        echo -e "${YELLOW}Continuing without them (--yes).${NC}"
-        echo ""
-        return 0
-    fi
-
-    local yn
-    read -rp "Continue anyway? [y/N] " yn
-    [[ "$yn" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 1; }
-}
-
-_check_floor() {
-    local cmd="$1" floor="$2" raw ver
-    command -v "$cmd" >/dev/null 2>&1 || return 0
-    raw="$("$cmd" --version 2>/dev/null || true)"
-    ver="$(extract_version "$raw")" || return 0
-    if ! version_ge "$ver" "$floor"; then
-        echo -e "${YELLOW}Warning:${NC} $cmd $ver is older than the recommended $floor floor."
+        extract_version "$("$1" --version 2>/dev/null)"
     fi
 }
 
-check_version_floors() {
-    _check_floor zellij "$FLOOR_ZELLIJ"
-    _check_floor fzf "$FLOOR_FZF"
+floor_of() {
+    case "$1" in
+        bash) echo "$FLOOR_BASH" ;;
+        zellij) echo "$FLOOR_ZELLIJ" ;;
+        *) echo "$FLOOR_FZF" ;;
+    esac
 }
+
+# check_tools — fill MISSING with the tools that are absent or too old.
+check_tools() {
+    local t floor v have=""
+    MISSING=()
+    for t in bash zellij fzf; do
+        floor="$(floor_of "$t")"
+        if ! command -v "$t" >/dev/null 2>&1; then
+            note "$t is not installed"
+            MISSING+=("$t")
+        elif v="$(tool_version "$t")" && [[ -n $v ]] && ! version_ge "$v" "$floor"; then
+            note "$t $v is older than $floor"
+            MISSING+=("$t")
+        else
+            have+="${have:+, }$t${v:+ $v}"
+        fi
+    done
+    [[ -z $have ]] || ok "found $have"
+}
+
+# download URL FILE
+download() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 2 -o "$2" "$1"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$2" "$1"
+    else
+        note "need curl or wget to download"
+        return 1
+    fi
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+
+# fetch_tool zellij|fzf — the official release binary into BIN_DIR, after
+# checking its published SHA-256.
+fetch_tool() {
+    local tool="$1" os arch tmp url v want got bin
+    os="$(uname -s)"
+    arch="$(uname -m)"
+    tmp="$(mktemp -d)" || return 1
+    case "$tool-$os-$arch" in
+        zellij-Linux-x86_64 | zellij-Linux-aarch64) url="$arch-unknown-linux-musl" ;;
+        zellij-Darwin-arm64) url="aarch64-apple-darwin" ;;
+        zellij-Darwin-x86_64) url="x86_64-apple-darwin" ;;
+        fzf-Linux-x86_64) url="linux_amd64" ;;
+        fzf-Linux-aarch64) url="linux_arm64" ;;
+        fzf-Darwin-arm64) url="darwin_arm64" ;;
+        fzf-Darwin-x86_64) url="darwin_amd64" ;;
+        *)
+            note "no $tool download for $os $arch"
+            return 1
+            ;;
+    esac
+    if [[ $tool == zellij ]]; then
+        # Its checksum file covers the binary inside the archive.
+        url="https://github.com/zellij-org/zellij/releases/latest/download/zellij-$url"
+        if ! download "$url.tar.gz" "$tmp/a.tar.gz" || ! download "$url.sha256sum" "$tmp/sums" ||
+            ! tar -xzf "$tmp/a.tar.gz" -C "$tmp" zellij; then
+            rm -rf "$tmp"
+            return 1
+        fi
+        want="$(cut -d' ' -f1 "$tmp/sums")"
+        got="$(sha256_of "$tmp/zellij")"
+    else
+        download https://api.github.com/repos/junegunn/fzf/releases/latest "$tmp/latest" || { rm -rf "$tmp"; return 1; }
+        v="$(sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' "$tmp/latest" | head -n 1)"
+        bin="fzf-$v-$url.tar.gz"
+        url="https://github.com/junegunn/fzf/releases/download/v$v"
+        if ! download "$url/$bin" "$tmp/a.tar.gz" || ! download "$url/fzf_${v}_checksums.txt" "$tmp/sums" ||
+            ! tar -xzf "$tmp/a.tar.gz" -C "$tmp" fzf; then
+            rm -rf "$tmp"
+            return 1
+        fi
+        want="$(grep -F "  $bin" "$tmp/sums" | cut -d' ' -f1)"
+        got="$(sha256_of "$tmp/a.tar.gz")"
+    fi
+    if [[ -z $want || $want != "$got" ]]; then
+        rm -rf "$tmp"
+        note "$tool: the download does not match its published checksum, not installing it"
+        return 1
+    fi
+    mkdir -p "$BIN_DIR" && chmod +x "$tmp/$tool" && mv -f "$tmp/$tool" "$BIN_DIR/$tool"
+    v=$?
+    rm -rf "$tmp"
+    ((v == 0)) && ok "installed $tool $(PATH="$BIN_DIR:$PATH" tool_version "$tool") in $(tilde "$BIN_DIR")"
+}
+
+# still_missing — drop from MISSING what is installed by now.
+still_missing() {
+    local t
+    local -a still=()
+    hash -r
+    for t in "${MISSING[@]}"; do
+        if ! command -v "$t" >/dev/null 2>&1 || ! version_ge "$(tool_version "$t")" "$(floor_of "$t")"; then
+            still+=("$t")
+        fi
+    done
+    MISSING=(${still[@]+"${still[@]}"})
+}
+
+# install_tools — offer to install what check_tools found missing: with the
+# system's package manager when it has them all, else (or when that fails)
+# as official binaries.
+install_tools() {
+    local cmd="" mgr t
+    ((${#MISSING[@]})) || return 0
+    if mgr="$(detect_pkg_mgr)"; then
+        cmd="$(pkg_install_cmd "$mgr" "${MISSING[@]}")" || cmd=""
+    fi
+    INSTALL_HINT="${cmd:-$NPX --deps}"
+    if [[ -n $cmd ]]; then
+        ((DEPS)) || { ((!YES)) && ask "    Install with \"$cmd\"?"; } || return 0
+        $cmd && still_missing && ((${#MISSING[@]} == 0)) && return 0
+        note "that did not work"
+        still_missing
+    fi
+    if [[ " ${MISSING[*]} " == *" bash "* ]]; then
+        note "install bash $FLOOR_BASH or newer first (macOS: brew install bash)"
+    elif ((DEPS)) || { ((!YES)) && ask "    Download ${MISSING[*]} from their official GitHub releases to $(tilde "$BIN_DIR")?"; }; then
+        for t in "${MISSING[@]}"; do
+            fetch_tool "$t" || note "could not install $t"
+        done
+        still_missing
+    fi
+}
+
+# ── Install ────────────────────────────────────────────────────────────
 
 # install_fail MSG — print an install error and exit 1.
 install_fail() {
-    echo -e "${RED}Error:${NC} $1" >&2
+    printf '%s\n' "${RED}Error:${NC} $1" >&2
     exit 1
 }
 
-do_install() {
-    echo -e "${CYAN}Installing ${SCRIPT_NAME}...${NC}"
-    mkdir -p "$INSTALL_DIR" "$BIN_DIR" ||
-        install_fail "could not create $INSTALL_DIR or $BIN_DIR"
-    cp "$SOURCE" "${INSTALL_DIR}/${SCRIPT_NAME}.sh" ||
-        install_fail "could not copy $SOURCE to $INSTALL_DIR"
-    chmod +x "${INSTALL_DIR}/${SCRIPT_NAME}.sh" ||
-        install_fail "could not make ${INSTALL_DIR}/${SCRIPT_NAME}.sh executable"
-    ln -sf "${INSTALL_DIR}/${SCRIPT_NAME}.sh" "${BIN_DIR}/${SCRIPT_NAME}" ||
-        install_fail "could not create the symlink ${BIN_DIR}/${SCRIPT_NAME}"
-    echo -e "${GREEN}✓${NC} Installed to ${INSTALL_DIR}/${SCRIPT_NAME}.sh"
-    echo -e "${GREEN}✓${NC} Symlinked at ${BIN_DIR}/${SCRIPT_NAME}"
-    echo ""
+# put_file SRC DEST — copy by rename, never over the old file: bash reads
+# scripts as it runs them, so writing into one that open panes are running
+# would make them execute garbage.
+put_file() {
+    cp "$1" "$2.new.$$" && chmod 755 "$2.new.$$" && mv -f "$2.new.$$" "$2"
 }
 
-# ── claude-zellij ─────────────────────────────────────────────────────
-
-# install_claude_zellij — copy the bundled wrapper into INSTALL_DIR and
-# symlink it at BIN_DIR/claude-zellij. A different claude-zellij already
-# there (e.g. a hand-made one) is kept as claude-zellij.bak[.N] first; the
-# path itself stays the same, so panes Zellij saved with it still restore.
-install_claude_zellij() {
-    local link="${BIN_DIR}/${CZ_NAME}" target="${INSTALL_DIR}/${CZ_NAME}.sh" bak n=1
-    cp "$CZ_SOURCE" "$target" || install_fail "could not copy $CZ_SOURCE to $INSTALL_DIR"
-    chmod +x "$target" || install_fail "could not make $target executable"
-    if [[ -e $link || -L $link ]] && ! [[ $link -ef $target ]]; then
-        bak="${link}.bak"
+# link_bin NAME TARGET — symlink BIN_DIR/NAME to TARGET. Something else of
+# that name (e.g. a hand-made claude-zellij) is kept as NAME.bak[.N]; the
+# path stays the same, so panes Zellij saved with it still restore.
+link_bin() {
+    local link="$BIN_DIR/$1" bak n=1
+    if [[ -e $link || -L $link ]] && [[ "$(readlink "$link" 2>/dev/null)" != "$INSTALL_DIR"/* ]]; then
+        bak="$link.bak"
         while [[ -e $bak || -L $bak ]]; do
-            bak="${link}.bak.$n"
+            bak="$link.bak.$n"
             n=$((n + 1))
         done
         mv "$link" "$bak" || install_fail "could not back up $link"
-        echo -e "${YELLOW}Note:${NC} kept your previous ${CZ_NAME} as $bak"
+        note "kept your previous $1 as $(tilde "$bak")"
     fi
-    ln -sf "$target" "$link" || install_fail "could not create the symlink $link"
-    echo -e "${GREEN}✓${NC} Installed ${CZ_NAME} at $link"
+    ln -sfn "$2" "$link" || install_fail "could not create the symlink $link"
 }
 
-# claude_rc_file — the rc file the claude alias goes in for $SHELL; returns
-# 1 for shells we don't handle.
-claude_rc_file() {
+do_install() {
+    local f a
+    mkdir -p "$INSTALL_DIR" "$BIN_DIR" 2>/dev/null ||
+        install_fail "could not create $INSTALL_DIR or $BIN_DIR"
+    for f in $FILES; do
+        put_file "$REPO_DIR/$f" "$INSTALL_DIR/$f" 2>/dev/null ||
+            install_fail "could not write $INSTALL_DIR/$f"
+    done
+    link_bin "$SCRIPT_NAME" "$INSTALL_DIR/$SCRIPT_NAME.sh"
+    if ((!NO_AGENTS)); then
+        for a in $AGENTS; do
+            link_bin "$a-zellij" "$INSTALL_DIR/agent-zellij.sh"
+        done
+    fi
+    # The pre-2.1 name of agent-zellij.sh.
+    rm -f "$INSTALL_DIR/claude-zellij.sh"
+    ok "installed $(tilde "$BIN_DIR/$SCRIPT_NAME")"
+}
+
+# rc_file — the rc file of $SHELL; returns 1 for shells we don't handle.
+rc_file() {
     case "$(basename "${SHELL:-sh}")" in
         zsh) printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" ;;
-        bash) printf '%s\n' "$HOME/.bashrc" ;;
-        fish) printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/${CZ_NAME}.fish" ;;
+        bash)
+            # macOS terminals start login shells, which skip .bashrc.
+            if [[ $(uname -s) == Darwin ]]; then
+                printf '%s\n' "$HOME/.bash_profile"
+            else
+                printf '%s\n' "$HOME/.bashrc"
+            fi
+            ;;
+        fish) printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish" ;;
         *) return 1 ;;
     esac
 }
 
-# claude_alias_snippet RC — the guarded alias block for RC's shell. It adds
-# no claude flags: claude-zellij passes on whatever you type.
-claude_alias_snippet() {
+# rc_block RC — the lines added to RC.
+rc_block() {
+    local f="$INSTALL_DIR/shell.sh"
     case "$1" in
         *.fish)
-            cat <<'SNIP'
-# claude-zellij (zellij-jolt): inside Zellij, `claude` reopens its
-# conversation when Zellij restores the pane.
-if set -q ZELLIJ; and command -q claude-zellij
-    alias claude claude-zellij
-end
-SNIP
+            f="${f%.sh}.fish"
+            printf '%s\ntest -f "%s"; and source "%s"\n%s\n' "$RC_START" "$f" "$f" "$RC_END"
             ;;
-        *)
-            cat <<'SNIP'
-# claude-zellij (zellij-jolt): inside Zellij, `claude` reopens its
-# conversation when Zellij restores the pane.
-if [[ -n ${ZELLIJ:-} ]] && command -v claude-zellij >/dev/null 2>&1; then
-    alias claude='claude-zellij'
-fi
-SNIP
-            ;;
+        *) printf '%s\nif [ -f "%s" ]; then . "%s"; fi\n%s\n' "$RC_START" "$f" "$f" "$RC_END" ;;
     esac
 }
 
-# have_claude — an executable claude on PATH. Not `command -v`: bash falls
+setup_shell() {
+    local rc
+    ((NO_AGENTS)) && return 0
+    if ! rc="$(rc_file)"; then
+        note "unknown shell: add $(tilde "$BIN_DIR") to your PATH and source $(tilde "$INSTALL_DIR/shell.sh") from its rc file"
+        return 0
+    fi
+    if grep -qF "$RC_START" "$rc" 2>/dev/null; then
+        ok "shell setup already in $(tilde "$rc")"
+        return 0
+    fi
+    mkdir -p "$(dirname "$rc")" || install_fail "could not create $(dirname "$rc")"
+    # shellcheck disable=SC2094  # rc_block only looks at the name
+    {
+        [[ ! -s $rc ]] || echo ""
+        rc_block "$rc"
+    } >>"$rc" || install_fail "could not write $rc"
+    ok "added shell setup to $(tilde "$rc")"
+}
+
+# found_agents — installed agents, comma-separated.
+found_agents() {
+    local a out=""
+    for a in $AGENTS; do
+        have_cmd "$a" && out+="${out:+, }$a"
+    done
+    printf '%s\n' "$out"
+}
+
+# have_cmd NAME — an executable NAME on PATH. Not `command -v`: bash falls
 # back to a non-executable file, like the stub a broken npm install leaves.
-have_claude() {
+have_cmd() {
     local d ifs=$IFS
     local -a dirs
     IFS=: read -r -a dirs <<<"${PATH:-}"
     IFS=$ifs
     for d in ${dirs[@]+"${dirs[@]}"}; do
-        [[ -f ${d:-.}/claude && -x ${d:-.}/claude ]] && return 0
+        [[ -f ${d:-.}/$1 && -x ${d:-.}/$1 ]] && return 0
     done
     return 1
 }
 
-# setup_claude_alias — add the alias block to the shell rc, unless claude
-# isn't installed, the shell is unknown, or the rc (for fish: the conf.d
-# file or config.fish) already mentions claude-zellij — an existing setup
-# is left exactly as it is.
-setup_claude_alias() {
-    local rc ans f
-    local -a check
-    if ! have_claude; then
-        echo "claude not found — skipping the claude alias (re-run install.sh after installing Claude Code)."
-        return 0
+report_agents() {
+    local list
+    ((NO_AGENTS)) && return 0
+    list="$(found_agents)"
+    if [[ -n $list ]]; then
+        ok "conversations and pane names will survive restarts for: $list"
+    else
+        ok "ready for claude, codex, opencode, omp, gemini, pi and grok once you install one"
     fi
-    if ! rc="$(claude_rc_file)"; then
-        echo -e "${YELLOW}Note:${NC} unknown shell — inside Zellij, alias claude=claude-zellij yourself to use it."
-        return 0
-    fi
-    check=("$rc")
-    [[ $rc == *.fish ]] && check+=("${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish")
-    for f in "${check[@]}"; do
-        if [[ -f $f ]] && grep -q "$CZ_NAME" "$f" 2>/dev/null; then
-            echo -e "${GREEN}✓${NC} claude alias already set up in $f — left unchanged"
-            return 0
-        fi
-    done
-    if [[ $YES -ne 1 ]]; then
-        read -rp "Inside Zellij, make 'claude' reopen its conversation after a restore (adds an alias to $rc)? [Y/n] " ans || ans="n"
-        [[ -z $ans || $ans =~ ^[Yy]$ ]] || return 0
-    fi
-    mkdir -p "$(dirname "$rc")" || install_fail "could not create $(dirname "$rc")"
-    # shellcheck disable=SC2094  # the snippet function only looks at the name
-    {
-        [[ ! -s $rc ]] || echo ""
-        claude_alias_snippet "$rc"
-    } >>"$rc" || install_fail "could not write $rc"
-    echo -e "${GREEN}✓${NC} Added the claude alias to $rc (new shells pick it up)"
 }
 
-maybe_install_claude() {
-    [[ $NO_CLAUDE -eq 1 ]] && return 0
-    install_claude_zellij
-    setup_claude_alias
-    echo ""
+# strip_rc FILE — remove our marked block (and the blank line before it).
+strip_rc() {
+    local tmp
+    grep -qF "$RC_START" "$1" 2>/dev/null || return 1
+    tmp="$(mktemp)" || return 1
+    awk -v s="$RC_START" -v e="$RC_END" '
+        $0 == s { skip = 1; held = 0; next }
+        skip { if ($0 == e) skip = 0; next }
+        { if (held) print ""; held = 0 }
+        $0 == "" { held = 1; next }
+        { print }
+        END { if (held) print "" }' "$1" >"$tmp" &&
+        cat "$tmp" >"$1" # keeps symlinks and permissions
+    rm -f "$tmp"
 }
 
 do_uninstall() {
-    print_header
-    rm -f "${BIN_DIR}/${SCRIPT_NAME}"
-    # Only our own symlink: a hand-made claude-zellij is not ours to remove.
-    if [[ -L ${BIN_DIR}/${CZ_NAME} && ${BIN_DIR}/${CZ_NAME} -ef ${INSTALL_DIR}/${CZ_NAME}.sh ]]; then
-        rm -f "${BIN_DIR}/${CZ_NAME}"
-        echo -e "${GREEN}✓${NC} Removed ${BIN_DIR}/${CZ_NAME}"
-    fi
+    local a l f n=0
+    for a in "$SCRIPT_NAME" $AGENTS; do
+        l="$BIN_DIR/$a"
+        [[ $a == "$SCRIPT_NAME" ]] || l+="-zellij"
+        # Only our own symlinks: a hand-made claude-zellij is not ours.
+        if [[ -L $l && "$(readlink "$l")" == "$INSTALL_DIR"/* ]]; then
+            rm -f "$l"
+            n=$((n + 1))
+        fi
+    done
     rm -rf "$INSTALL_DIR"
-    echo -e "${GREEN}✓${NC} Removed ${BIN_DIR}/${SCRIPT_NAME}"
-    echo -e "${GREEN}✓${NC} Removed ${INSTALL_DIR}"
+    ok "removed zellij-jolt ($n links in $(tilde "$BIN_DIR"), $(tilde "$INSTALL_DIR"))"
+    for f in "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"; do
+        strip_rc "$f" && ok "removed the shell setup from $(tilde "$f")"
+    done
     echo ""
-    echo "This did not touch:"
-    echo "  - the claude alias block in your shell rc (inert without claude-zellij)"
-    echo "  - any shell rc auto-start snippet (zellij-jolt --init-shell)"
-    echo "  - any terminal config (alacritty/ghostty/kitty/wezterm/foot)"
-    echo "  - any GNOME custom keyboard shortcut"
-    echo "Remove those by hand if you added them."
+    echo "Not touched: your sessions, conversations and pins, zellij and fzf, and any"
+    echo "terminal config, --init-shell line or GNOME keyboard shortcut you added."
 }
 
-print_path_hint() {
-    if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
-        echo -e "${YELLOW}Note:${NC} $BIN_DIR is not in your PATH."
-        echo "Add to your shell rc:"
-        echo -e "  ${CYAN}export PATH=\"$BIN_DIR:\$PATH\"${NC}"
-        echo ""
-    fi
-}
+# ── Optional extras ────────────────────────────────────────────────────
 
-print_terminal_snippets() {
-    local term found=0
+show_terminal_help() {
+    local term found=0 sh
+    echo "Open zellij-jolt in every new window: add this to your terminal's config."
+    echo ""
     for term in "${TERMINALS[@]}"; do
         if command -v "$term" >/dev/null 2>&1; then
             found=1
-            echo -e "${CYAN}${term} hook${NC}"
-            echo ""
-            echo -e "${CYAN}$(terminal_snippet "$term" "${BIN_DIR}/${SCRIPT_NAME}")${NC}"
-            echo ""
+            printf '%s\n' "${CYAN}$term${NC}"
+            terminal_snippet "$term" "$BIN_DIR/$SCRIPT_NAME" | sed 's/^/  /'
+            printf '\n\n'
         fi
     done
     if [[ $found -eq 0 ]]; then
-        echo "No supported terminal emulator found on PATH."
-        echo "Configure yours to run: ${BIN_DIR}/${SCRIPT_NAME}"
+        echo "  (no known terminal found: set its shell or command to $BIN_DIR/$SCRIPT_NAME)"
         echo ""
     fi
-}
-
-print_init_shell_hint() {
-    local shell_name
-    shell_name="$(basename "${SHELL:-sh}")"
-    echo -e "${CYAN}Or auto-start on shell login${NC}"
-    echo "Run this to see the guarded snippet for your shell:"
-    echo -e "  ${CYAN}${SCRIPT_NAME} --init-shell ${shell_name}${NC}"
-    echo ""
+    sh="$(basename "${SHELL:-bash}")"
+    echo "Or start it from your shell instead:"
+    echo "  $SCRIPT_NAME --init-shell $sh >> $(tilde "$(rc_file || echo "your rc file")")"
 }
 
 maybe_register_gnome_shortcut() {
-    if [[ $NO_SHORTCUT -eq 1 ]]; then
-        return 0
-    fi
-    if ! gnome_detected; then
-        echo -e "${YELLOW}Non-GNOME (or unknown) desktop — register a shortcut manually if you want one.${NC}"
-        echo ""
-        return 0
-    fi
+    local ans cmd p
     # Never ask, and never register, non-interactively.
-    if [[ $YES -eq 1 ]]; then
-        return 0
-    fi
-
-    echo -e "${CYAN}GNOME detected.${NC}"
-    local ans cmd
+    [[ $NO_SHORTCUT -eq 1 || $YES -eq 1 ]] && return 0
+    gnome_detected || return 0
+    for p in $(gsettings_existing_paths); do
+        [[ "$(gsettings get "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$p" command 2>/dev/null)" == *zellij-jolt* ]] && return 0
+    done
     if ! cmd="$(gnome_shortcut_command "${BIN_DIR}/${SCRIPT_NAME}")"; then
-        echo -e "${YELLOW}No supported terminal emulator found — skipping the GNOME shortcut (it needs one to run in).${NC}"
-        echo ""
+        note "No supported terminal emulator found, so no keyboard shortcut"
         return 0
     fi
-    read -rp "Register a GNOME keyboard shortcut to launch zellij-jolt? [y/N] " ans || ans="n"
+    read -rp "    Open zellij-jolt with Ctrl+Shift+Enter anywhere in GNOME? [y/N] " ans || ans="n"
     if [[ "$ans" =~ ^[Yy]$ ]]; then
         gsettings_register_shortcut "zellij-jolt" "<Control><Shift>Return" "$cmd"
     fi
-    echo ""
 }
 
 print_done() {
-    echo -e "${GREEN}╭──────────────────────────────────────────╮${NC}"
-    echo -e "${GREEN}│${NC}  ${YELLOW}Jolted in!${NC}                              ${GREEN}│${NC}"
-    echo -e "${GREEN}╰──────────────────────────────────────────╯${NC}"
     echo ""
-    echo -e "Run ${GREEN}zellij-jolt${NC} to start the picker."
+    if ((${#MISSING[@]})); then
+        printf '%s\n' "${YELLOW}Almost there:${NC} zellij-jolt still needs ${MISSING[*]}. Install with:"
+        printf '%s\n' "  ${CYAN}$INSTALL_HINT${NC}"
+        return 0
+    fi
+    printf '%s\n' "${GREEN}Jolted in!${NC} Open a new terminal and run: ${CYAN}zellij-jolt${NC}"
+    printf '%s\n' "${DIM}Every new window: $NPX --terminal
+Problems: zellij-jolt --doctor${NC}"
 }
+
+# ── Main ───────────────────────────────────────────────────────────────
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --yes) YES=1 ;;
+            --yes | -y) YES=1 ;;
+            --deps) DEPS=1 ;;
             --no-shortcut) NO_SHORTCUT=1 ;;
-            --no-claude) NO_CLAUDE=1 ;;
-            --uninstall) UNINSTALL=1 ;;
+            --no-agents | --no-claude) NO_AGENTS=1 ;;
+            --terminal) ACTION=terminal ;;
+            --uninstall) ACTION=uninstall ;;
             --help | -h)
                 usage
                 exit 0
                 ;;
             *)
-                echo -e "${RED}Unknown option:${NC} $1" >&2
+                printf '%s\n' "${RED}Unknown option:${NC} $1" >&2
                 usage >&2
                 exit 1
                 ;;
@@ -525,26 +650,58 @@ parse_args() {
     fi
 }
 
-main() {
-    parse_args "$@"
-
-    if [[ $UNINSTALL -eq 1 ]]; then
-        do_uninstall
-        exit 0
+# bootstrap ARGS… — started without the other files (curl … | bash): get
+# the latest release and run its installer.
+bootstrap() {
+    local tmp rc
+    tmp="$(mktemp -d)" || install_fail "could not create a temporary directory"
+    if ! download "$REPO_URL/archive/refs/heads/main.tar.gz" "$tmp/a.tar.gz" ||
+        ! tar -xzf "$tmp/a.tar.gz" -C "$tmp" --strip-components 1; then
+        install_fail "could not download $REPO_URL"
     fi
+    if [[ ! -t 0 && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
+        bash "$tmp/install.sh" "$@" </dev/tty
+    else
+        bash "$tmp/install.sh" "$@"
+    fi
+    rc=$?
+    rm -rf "$tmp"
+    exit "$rc"
+}
 
-    print_header
-    check_dependencies
-    check_version_floors
+main() {
+    local v rc
+    parse_args "$@"
+    case "$ACTION" in
+        uninstall)
+            do_uninstall
+            exit 0
+            ;;
+        terminal)
+            show_terminal_help
+            exit 0
+            ;;
+    esac
+    [[ -f $REPO_DIR/agent-zellij.sh && -f $REPO_DIR/$SCRIPT_NAME.sh ]] || bootstrap "$@"
+
+    v="$(sed -n 's/^JOLT_VERSION="\(.*\)"/\1/p' "$REPO_DIR/$SCRIPT_NAME.sh")"
+    printf '%s\n' "${GREEN}⚡ zellij-jolt $v${NC}"
+    if ((!YES)); then
+        rc="$(rc_file)" && ((!NO_AGENTS)) && rc=" and adds a line to $(tilde "$rc")" || rc=""
+        ask "Installs to $(tilde "$BIN_DIR")$rc. Go ahead?" || { echo "Nothing changed."; exit 0; }
+    fi
+    # The terminal running this may predate the PATH line in the shell rc.
+    PATH="$BIN_DIR:$PATH"
+    check_tools
+    install_tools
     do_install
-    maybe_install_claude
-    print_path_hint
-    print_terminal_snippets
-    print_init_shell_hint
+    setup_shell
+    report_agents
     maybe_register_gnome_shortcut
     print_done
 }
 
 if [[ "${JOLT_INSTALL_NO_MAIN:-0}" != "1" ]]; then
     main "$@"
+    exit
 fi
