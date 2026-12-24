@@ -35,7 +35,7 @@ It's **plain bash** with no daemon and no plugin. It reads Zellij's own session 
 npx github:AjayVasan/Zellij-Jolt
 ```
 
-It asks once, installs, and offers to fetch `zellij` and `fzf` if you don't have them. Open a new terminal and run `zellij-jolt`. No Node? See [Install](#install).
+It asks once, installs, and offers to fetch `zellij` and `fzf` if you don't have them. Open a new terminal and run `zellij-jolt`. This needs Node and `git`; without Node, see [Install](#install).
 
 Then make it your terminal's shell or bind it inside Zellij. See [Setup](#setup).
 
@@ -112,7 +112,7 @@ The installer:
 
 - copies the scripts to `~/.local/share/zellij-jolt/` and links the commands in `~/.local/bin/`;
 - offers to install a missing `zellij` or `fzf`, with your package manager when it has both, otherwise as the official GitHub binaries, checked against their published SHA-256;
-- adds one marked block to `~/.zshrc`, `~/.bashrc` or fish's `conf.d`, which puts `~/.local/bin` on your `PATH` and turns on [AI agent panes](#ai-agent-panes);
+- adds one marked block to `~/.zshrc`, `~/.bashrc` or `config.fish`, which puts `~/.local/bin` on your `PATH` and turns on [AI agent panes](#ai-agent-panes);
 - on GNOME, offers a keyboard shortcut.
 
 | Option | |
